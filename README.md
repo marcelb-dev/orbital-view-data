@@ -15,7 +15,7 @@ GitHub Pages publishes the files in `data/`. `data/.nojekyll` keeps Pages from r
 
 `https://celestrak.org/NORAD/elements/gp.php?CATNR=25544&FORMAT=CSV`
 
-with a dedicated User-Agent, a 30-second timeout, and retries. The download is accepted only when the CSV has the required GP headers, a NORAD `25544` row, a parseable ISO `EPOCH`, and finite numeric orbital elements.
+with a dedicated User-Agent, a 30-second timeout, and retries. The download is accepted only when the CSV has the required GP headers, a NORAD `25544` row, a parseable ISO `EPOCH`, and finite numeric orbital elements. A transient CelesTrak HTTP 5xx or timeout keeps the last good files and exits 0 with a warning, unless the stored `EPOCH` is more than 24 hours old.
 
 When `data/iss-gp.csv` changes, the workflow updates `data/iss-gp-meta.json` and commits to `main`. An identical CSV produces no commit. Because pushes made with the default `GITHUB_TOKEN` do not start other `on: push` workflows, a successful data commit calls `.github/workflows/deploy-pages.yml` so Pages republishes automatically. Human pushes to `main` still deploy through the Pages workflow directly.
 

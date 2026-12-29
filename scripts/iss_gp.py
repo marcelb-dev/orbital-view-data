@@ -7,10 +7,11 @@ import csv
 import io
 import json
 import math
+import socket
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 CELESTRAK_ISS_GP_CSV_URL = (
@@ -24,6 +25,7 @@ ISS_NORAD_CAT_ID = "25544"
 MAX_CSV_BYTES = 4096
 FETCH_TIMEOUT_SECONDS = 30
 FETCH_RETRIES = 3
+MAX_STORED_EPOCH_AGE = timedelta(hours=24)
 
 REQUIRED_COLUMNS = (
     "OBJECT_NAME",
@@ -59,6 +61,10 @@ NUMERIC_COLUMNS = (
 
 class IssGpError(ValueError):
     """Raised when a GP CSV payload cannot be accepted."""
+
+
+class TransientIssGpError(IssGpError):
+    """Raised when CelesTrak returns HTTP 5xx or the request times out."""
 
 
 def normalize_csv(text: str) -> str:
@@ -176,6 +182,16 @@ def validate_iss_gp_csv(text: str) -> dict[str, str]:
     return iss_row
 
 
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return True
+    text = str(reason if reason is not None else exc).lower()
+    return "timed out" in text or "timeout" in text
+
+
 def fetch_iss_gp_csv(
     url: str = CELESTRAK_ISS_GP_CSV_URL,
     timeout: int = FETCH_TIMEOUT_SECONDS,
@@ -183,6 +199,7 @@ def fetch_iss_gp_csv(
 ) -> str:
     """Download the ISS GP CSV with a User-Agent, timeout, and retry."""
     last_error: Exception | None = None
+    last_was_transient = False
     request = urllib.request.Request(
         url,
         headers={
@@ -196,6 +213,8 @@ def fetch_iss_gp_csv(
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 status = getattr(response, "status", 200)
+                if status >= 500:
+                    raise TransientIssGpError(f"CelesTrak returned HTTP {status}")
                 if status != 200:
                     raise IssGpError(f"CelesTrak returned HTTP {status}")
                 payload = response.read(MAX_CSV_BYTES)
@@ -205,13 +224,63 @@ def fetch_iss_gp_csv(
                         f"ISS GP CSV exceeds {MAX_CSV_BYTES} byte cap"
                     )
             return payload.decode("utf-8")
-        except (urllib.error.URLError, TimeoutError, UnicodeDecodeError, IssGpError) as exc:
+        except urllib.error.HTTPError as exc:
+            # CelesTrak asks clients to stop immediately on HTTP 5xx.
+            if exc.code >= 500:
+                raise TransientIssGpError(
+                    f"CelesTrak returned HTTP {exc.code}"
+                ) from exc
             last_error = exc
+            last_was_transient = False
+            if attempt == retries:
+                break
+            time.sleep(2 ** (attempt - 1))
+        except TransientIssGpError:
+            raise
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            socket.timeout,
+            UnicodeDecodeError,
+            IssGpError,
+        ) as exc:
+            last_error = exc
+            last_was_transient = _is_timeout_error(exc)
             if attempt == retries:
                 break
             time.sleep(2 ** (attempt - 1))
 
-    raise IssGpError(f"Failed to fetch ISS GP CSV after {retries} attempts: {last_error}")
+    message = f"Failed to fetch ISS GP CSV after {retries} attempts: {last_error}"
+    if last_was_transient:
+        raise TransientIssGpError(message)
+    raise IssGpError(message)
+
+
+def read_stored_epoch(csv_path: Path) -> datetime | None:
+    """Return the stored ISS EPOCH, or None when the file cannot be used."""
+    if not csv_path.exists():
+        return None
+    try:
+        row = validate_iss_gp_csv(csv_path.read_text(encoding="utf-8"))
+        return parse_iso_epoch(row["EPOCH"])
+    except (OSError, IssGpError, KeyError):
+        return None
+
+
+def stored_epoch_is_too_old(
+    csv_path: Path,
+    *,
+    now: datetime | None = None,
+    max_age: timedelta = MAX_STORED_EPOCH_AGE,
+) -> bool:
+    """True when the stored EPOCH is missing or more than max_age old."""
+    epoch = read_stored_epoch(csv_path)
+    if epoch is None:
+        return True
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return (current - epoch) > max_age
 
 
 def utc_seconds_timestamp(now: datetime | None = None) -> str:

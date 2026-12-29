@@ -8,7 +8,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from iss_gp import IssGpError, fetch_iss_gp_csv, stage_iss_gp_update
+from iss_gp import (
+    IssGpError,
+    TransientIssGpError,
+    fetch_iss_gp_csv,
+    stage_iss_gp_update,
+    stored_epoch_is_too_old,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 CSV_PATH = ROOT / "data" / "iss-gp.csv"
@@ -19,6 +25,18 @@ def main() -> int:
     try:
         incoming = fetch_iss_gp_csv()
         changed = stage_iss_gp_update(CSV_PATH, META_PATH, incoming)
+    except TransientIssGpError as exc:
+        if stored_epoch_is_too_old(CSV_PATH):
+            print(
+                f"ISS GP update rejected: {exc}; stored EPOCH is more than 24h old",
+                file=sys.stderr,
+            )
+            return 1
+        print(
+            f"::warning::CelesTrak fetch failed ({exc}); keeping last good ISS GP data"
+        )
+        print("changed=false")
+        return 0
     except IssGpError as exc:
         print(f"ISS GP update rejected: {exc}", file=sys.stderr)
         return 1
